@@ -4,6 +4,8 @@ Herramienta en Python para automatizar el reconocimiento inicial de una máquina
 
 Cada vez que empiezo una máquina en Hack The Box o TryHackMe, lo primero que hago es lo mismo: un escaneo rápido de todos los puertos y, después, uno detallado sobre los que están abiertos. FirstRecon hace esos dos pasos por mí, me enseña un resumen claro en la terminal y me deja un informe en Markdown listo para tomar notas y empezar el writeup.
 
+![FirstRecon en acción](docs/Captura.PNG)
+
 > **Aviso legal:** úsala solo en sistemas propios, en plataformas de laboratorio (HTB, THM, VulnHub…) o con autorización expresa del propietario. Escanear sistemas ajenos sin permiso es ilegal.
 
 ## Qué hace
