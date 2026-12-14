@@ -7,7 +7,11 @@ Lanza un escaneo en dos fases sobre un objetivo:
   2. Detallado (-sC -sV) solo sobre esos puertos.
 
 Después busca exploits públicos para cada servicio y versión con searchsploit
-(Exploit-DB), muestra un resumen en la terminal y genera un informe en Markdown.
+(Exploit-DB), opcionalmente consulta los CVE en NVD, saca pistas de los
+resultados, prepara una checklist de enumeración por servicio, muestra un
+resumen en la terminal y genera un informe en Markdown.
+
+FirstRecon solo reconoce y sugiere: no lanza exploits ni ataques por sí misma.
 
 Los exploits encontrados son INDICIOS basados en la versión detectada: hay que
 verificarlos siempre a mano (puede haber parches o configuraciones distintas).
@@ -19,6 +23,10 @@ autorización expresa del propietario.
 import argparse
 import json
 import ipaddress
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import os
 import re
 import shutil
@@ -30,7 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "0.2.1"
+__version__ = "0.3.3"
 
 try:
     from rich.console import Console
@@ -63,6 +71,21 @@ class Port:
     exploit_query: str = ""
     exploit_note: str = ""
     exploit_discarded: int = 0
+    cpes: list = field(default_factory=list)
+    checklist: list = field(default_factory=list)   # pasos de enumeración sugeridos
+    cves: list = field(default_factory=list)
+    cve_note: str = ""
+    cve_discarded: int = 0
+
+    @property
+    def is_web(self) -> bool:
+        return "http" in self.service
+
+    @property
+    def url(self) -> str:
+        scheme = "https" if self.tunnel == "ssl" or self.service == "https" else "http"
+        default = 443 if scheme == "https" else 80
+        return f"{scheme}://{{host}}" + ("" if self.number == default else f":{self.number}")
 
     @property
     def relevant_exploits(self) -> list:
@@ -88,6 +111,8 @@ class ScanResult:
     hostnames: list = field(default_factory=list)
     ports: list = field(default_factory=list)
     nmap_command: str = ""
+    hints: list = field(default_factory=list)       # (prioridad, texto)
+    domains: list = field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- #
@@ -209,6 +234,7 @@ def parse_nmap_xml(path: Path, target: str = "") -> ScanResult:
             port.version = svc.get("version", "")
             port.extrainfo = svc.get("extrainfo", "")
             port.tunnel = svc.get("tunnel", "")
+            port.cpes = [c.text.strip() for c in svc.findall("cpe") if c.text]
         for script in p.findall("script"):
             raw = (script.get("output") or "").strip("\n")
             port.scripts[script.get("id", "")] = textwrap.dedent(raw).rstrip()
@@ -444,6 +470,329 @@ def search_all_exploits(result: "ScanResult") -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Análisis: pistas en los resultados y checklist de enumeración
+# --------------------------------------------------------------------------- #
+# Puertos en los que se espera encontrar cada servicio
+STANDARD_PORTS = {
+    "ftp": {21}, "ssh": {22}, "telnet": {23}, "smtp": {25, 465, 587}, "domain": {53},
+    "http": {80, 8000, 8008, 8080, 8888}, "https": {443, 8443}, "kerberos-sec": {88},
+    "pop3": {110, 995}, "msrpc": {135}, "netbios-ssn": {139, 445}, "imap": {143, 993},
+    "ldap": {389, 636, 3268, 3269}, "microsoft-ds": {445}, "ms-sql-s": {1433},
+    "mysql": {3306}, "ms-wbt-server": {3389}, "postgresql": {5432}, "vnc": {5900},
+    "redis": {6379}, "nfs": {2049}, "rpcbind": {111}, "snmp": {161},
+}
+
+CMS_SIGNATURES = {
+    "wordpress": ("WordPress", "wpscan --url {url} --enumerate p,t,u"),
+    "joomla": ("Joomla", "joomscan -u {url}"),
+    "drupal": ("Drupal", "droopescan scan drupal -u {url}"),
+    "moodle": ("Moodle", "revisa /admin/environment.php y la versión en /lib/upgrade.txt"),
+}
+
+DOMAIN_RE = re.compile(r"\b((?:[a-z0-9-]+\.)+(?:htb|thm|local|lab|com|net|org|es|io|corp|internal))\b", re.I)
+REDIRECT_RE = re.compile(r"redirect to (https?://[^\s/]+)", re.I)
+
+
+def add_hint(result: ScanResult, priority: int, text: str) -> None:
+    if (priority, text) not in result.hints:
+        result.hints.append((priority, text))
+
+
+def find_domains(result: ScanResult) -> None:
+    """Busca nombres de dominio en redirecciones, certificados y scripts de SMB/LDAP/RDP."""
+    found = []
+    for p in result.ports:
+        for script_id, output in p.scripts.items():
+            candidates = []
+            if script_id == "http-title":
+                candidates += [urllib.parse.urlparse(u).hostname or "" for u in REDIRECT_RE.findall(output)]
+            if script_id in ("ssl-cert", "smb-os-discovery", "rdp-ntlm-info", "ldap-rootdse"):
+                candidates += DOMAIN_RE.findall(output)
+            for name in candidates:
+                name = name.lower().strip(".")
+                if name and name not in found and not re.match(r"^\d+(\.\d+)+$", name) and name != "localhost":
+                    found.append(name)
+    result.domains = found
+    if found:
+        names = " ".join(found)
+        add_hint(result, 0, f"Dominio(s) detectado(s): {names}. Añádelos a /etc/hosts: "
+                            f"echo \"{result.target} {names}\" | sudo tee -a /etc/hosts")
+
+
+def analyze(result: ScanResult) -> None:
+    """Saca pistas de los resultados de Nmap y prepara la checklist de cada servicio."""
+    find_domains(result)
+    host = result.domains[0] if result.domains else result.target
+
+    for p in result.ports:
+        if p.state != "open":
+            continue
+        out = {k: v.lower() for k, v in p.scripts.items()}
+        svc = p.service
+
+        # Servicio en un puerto poco habitual
+        expected = STANDARD_PORTS.get(svc)
+        if expected and p.number not in expected and not (p.tunnel == "ssl" and p.number in STANDARD_PORTS["https"]):
+            add_hint(result, 1, f"{svc.upper()} en el puerto {p.number}, que no es el habitual "
+                                f"({', '.join(map(str, sorted(expected)))}).")
+
+        # Hallazgos de los scripts por defecto
+        if "anonymous ftp login allowed" in out.get("ftp-anon", ""):
+            add_hint(result, 0, f"FTP anónimo permitido en el puerto {p.number}.")
+        risky = re.search(r"potentially risky methods:\s*(.+)", out.get("http-methods", ""))
+        if risky:
+            add_hint(result, 0, f"Métodos HTTP potencialmente peligrosos en {p.number}: {risky.group(1).upper().strip()}.")
+        if out.get("http-git"):
+            add_hint(result, 0, f"Repositorio .git expuesto en el puerto {p.number}.")
+        if out.get("http-robots.txt"):
+            add_hint(result, 1, f"robots.txt con entradas ocultas en el puerto {p.number}: revísalo.")
+        if "message signing enabled but not required" in out.get("smb2-security-mode", "") \
+                or "message_signing: disabled" in out.get("smb-security-mode", ""):
+            add_hint(result, 2, "Firma SMB no obligatoria.")
+        if "account_used: guest" in out.get("smb-security-mode", ""):
+            add_hint(result, 0, "SMB acepta la cuenta de invitado (guest).")
+
+        # Gestores de contenido
+        web_text = " ".join(out.get(k, "") for k in ("http-generator", "http-title"))
+        cms_found = []
+        for key, (name, command) in CMS_SIGNATURES.items():
+            if key in web_text:
+                cms_found.append((name, command))
+                add_hint(result, 0, f"{name} detectado en el puerto {p.number}.")
+
+        # Checklist de enumeración por servicio
+        ip, port = result.target, p.number
+        url = p.url.format(host=host)
+        steps = []
+        if p.is_web:
+            steps += [
+                f"Abrir {url} en el navegador y revisar el código fuente",
+                f"Identificar tecnologías: `whatweb {url}`",
+                f"Revisar `{url}/robots.txt` y `{url}/sitemap.xml`",
+                f"Buscar directorios: `gobuster dir -u {url} -w /usr/share/wordlists/dirb/common.txt`",
+            ]
+            if result.domains:
+                steps.append(f"Buscar subdominios (virtual hosts): `gobuster vhost -u {url} "
+                             f"-w /usr/share/seclists/Discovery/DNS/subdomains-top1million-5000.txt --append-domain`")
+            if p.tunnel == "ssl" or svc == "https":
+                steps.append(f"Revisar el certificado (nombres y dominios): `openssl s_client -connect {ip}:{port} </dev/null`")
+            for name, command in cms_found:
+                steps.append(f"Enumerar {name}: `{command.format(url=url)}`")
+        elif svc == "ftp":
+            steps += [f"Comprobar acceso anónimo: `ftp {ip} {port}` (usuario `anonymous`)",
+                      "Si hay acceso, listar y descargar lo que haya: `ls -la`, `get`"]
+        elif svc == "ssh":
+            steps += ["Anotar la versión: si es antigua, revisar la enumeración de usuarios",
+                      "Guardar para más tarde: probar las credenciales que encuentres en otros servicios"]
+        elif svc in ("netbios-ssn", "microsoft-ds"):
+            steps += [f"Listar recursos compartidos sin credenciales: `smbclient -L //{ip} -N`",
+                      f"Enumeración general: `enum4linux -a {ip}`",
+                      f"Ver permisos de cada recurso: `smbmap -H {ip}`"]
+        elif svc in ("ldap",):
+            steps += [f"Contextos de nombres: `ldapsearch -x -H ldap://{ip} -s base namingcontexts`"]
+        elif svc == "domain":
+            steps.append(f"Intentar transferencia de zona: `dig axfr @{ip} {result.domains[0] if result.domains else '<dominio>'}`")
+        elif svc == "smtp":
+            steps.append(f"Ver banner y comandos admitidos: `nc -nv {ip} {port}` y después `EHLO test`")
+        elif svc == "mysql":
+            steps.append(f"Comprobar acceso sin contraseña: `mysql -h {ip} -P {port} -u root`")
+        elif svc == "postgresql":
+            steps.append(f"Comprobar acceso: `psql -h {ip} -p {port} -U postgres`")
+        elif svc == "redis":
+            steps.append(f"Comprobar acceso sin autenticación: `redis-cli -h {ip} -p {port} info`")
+        elif svc in ("nfs", "rpcbind"):
+            steps.append(f"Ver exportaciones NFS: `showmount -e {ip}`")
+        elif svc == "snmp":
+            steps.append(f"Consultar con la comunidad pública: `snmpwalk -v2c -c public {ip}`")
+        elif svc in ("ms-wbt-server", "vnc", "winrm", "wsman"):
+            steps.append("Guardar para más tarde: acceso remoto si consigues credenciales")
+        else:
+            steps.append(f"Identificar el servicio a mano: `nc -nv {ip} {port}`")
+        if p.relevant_exploits:
+            steps.append(f"Revisar los {len(p.relevant_exploits)} posibles exploits y comprobar si aplican "
+                         f"(`searchsploit -x <EDB-ID>` para leer cada uno)")
+        p.checklist = steps
+
+    result.hints.sort(key=lambda h: h[0])
+
+
+# --------------------------------------------------------------------------- #
+# CVE y gravedad desde la API pública de NVD (opcional, --cve)
+# --------------------------------------------------------------------------- #
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "": 4}
+SEVERITY_ES = {"CRITICAL": "crítica", "HIGH": "alta", "MEDIUM": "media", "LOW": "baja", "": "-"}
+
+
+@dataclass
+class CVE:
+    cve_id: str
+    score: float
+    severity: str
+    description: str
+
+    @property
+    def url(self) -> str:
+        return f"https://nvd.nist.gov/vuln/detail/{self.cve_id}"
+
+
+def nmap_cpe_to_23(cpe: str, version: str) -> str:
+    """'cpe:/a:openbsd:openssh:7.2p2' -> 'cpe:2.3:a:openbsd:openssh:7.2p2'.
+    Si Nmap no incluye la versión, se añade la detectada."""
+    if not cpe.startswith("cpe:/"):
+        return ""
+    parts = cpe[5:].split(":")
+    if len(parts) < 3 or parts[0] != "a":
+        return ""
+    vendor, product = parts[1], parts[2]
+    ver = parts[3] if len(parts) > 3 and parts[3] else version
+    if not ver:
+        return ""
+    # NVD separa los parches de OpenSSH y similares (7.2p2 -> 7.2 + update p2).
+    # Se consulta solo con la versión base, para que entren los CVE definidos por
+    # rango ("antes de 7.3"), y después se filtra en local con la versión completa.
+    m = re.match(r"^(\d+(?:\.\d+)+)(p\d+)$", ver)
+    base = m.group(1) if m else ver
+    return f"cpe:2.3:a:{vendor}:{product}:{base}"
+
+
+def cve_applies(cve: dict, vendor: str, product: str, mine: tuple) -> bool:
+    """Comprueba en la configuración del CVE si nuestra versión está afectada.
+
+    Solo cuenta las entradas del mismo fabricante y producto que indiquen una
+    versión concreta o un rango. Las genéricas ("cualquier versión" sin rango)
+    se ignoran porque suelen depender de otro producto o sistema.
+    """
+    for config in cve.get("configurations", []):
+        for node in config.get("nodes", []):
+            for match in node.get("cpeMatch", []):
+                if not match.get("vulnerable", True):
+                    continue
+                parts = match.get("criteria", "").split(":")
+                if len(parts) < 6 or parts[3] != vendor or parts[4] != product:
+                    continue
+                ver = parts[5]
+                upd = parts[6] if len(parts) > 6 else "*"
+                if ver not in ("*", "-"):
+                    if upd in ("*", "-"):
+                        prefix = version_prefix(ver)
+                        if prefix and mine[:len(prefix)] == prefix:
+                            return True
+                    elif version_tuple(ver + upd) == mine:
+                        return True
+                    continue
+                bounds = {k: match.get(k) for k in ("versionStartIncluding", "versionStartExcluding",
+                                                    "versionEndIncluding", "versionEndExcluding") if match.get(k)}
+                if not bounds:
+                    continue
+                ok_range = True
+                if "versionStartIncluding" in bounds and mine < version_tuple(bounds["versionStartIncluding"]):
+                    ok_range = False
+                if "versionStartExcluding" in bounds and mine <= version_tuple(bounds["versionStartExcluding"]):
+                    ok_range = False
+                if "versionEndIncluding" in bounds and mine > version_tuple(bounds["versionEndIncluding"]):
+                    ok_range = False
+                if "versionEndExcluding" in bounds and mine >= version_tuple(bounds["versionEndExcluding"]):
+                    ok_range = False
+                if ok_range:
+                    return True
+    return False
+
+
+NVD_PAGE_SIZE = 2000
+NVD_MAX_PAGES = 5
+
+
+def nvd_request(params: dict, api_key: str) -> dict:
+    url = f"{NVD_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": f"FirstRecon/{__version__}"})
+    if api_key:
+        req.add_header("apiKey", api_key)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        return json.load(resp)
+
+
+def query_nvd(cpe23: str, api_key: str, full_version: str = "", pause: float = 6.5) -> tuple:
+    """Devuelve (CVE que aplican, número de descartados).
+
+    Se piden a NVD todos los CVE del PRODUCTO, sin versión: si se pregunta por la
+    versión exacta, NVD no devuelve los CVE definidos por rango ("de 2.4.17 a
+    2.4.38"), que son la mayoría de los modernos. El filtro por versión se hace
+    después en local con cve_applies().
+    """
+    _, _, _, vendor, product, base = cpe23.split(":")[:6]
+    product_cpe = f"cpe:2.3:a:{vendor}:{product}"
+    mine = version_tuple(full_version or base)
+
+    items, start, total = [], 0, None
+    for page in range(NVD_MAX_PAGES):
+        if page:
+            time.sleep(pause)
+        data = nvd_request({"virtualMatchString": product_cpe, "resultsPerPage": NVD_PAGE_SIZE,
+                            "startIndex": start}, api_key)
+        batch = data.get("vulnerabilities", [])
+        items += batch
+        total = data.get("totalResults", len(items))
+        start += len(batch)
+        if not batch or start >= total:
+            break
+
+    cves, discarded = [], 0
+    for item in items:
+        cve = item.get("cve", {})
+        if not cve_applies(cve, vendor, product, mine):
+            discarded += 1
+            continue
+        score, severity = 0.0, ""
+        metrics = cve.get("metrics", {})
+        for key in ("cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            if metrics.get(key):
+                m = metrics[key][0]
+                score = float(m.get("cvssData", {}).get("baseScore", 0.0))
+                severity = (m.get("cvssData", {}).get("baseSeverity") or m.get("baseSeverity") or "").upper()
+                break
+        desc = next((d.get("value", "") for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
+        cves.append(CVE(cve.get("id", ""), score, severity, desc.strip()))
+    cves.sort(key=lambda c: (SEVERITY_ORDER.get(c.severity, 4), -c.score))
+    return cves, discarded
+
+
+def search_all_cves(result: ScanResult, api_key: str) -> None:
+    info("Consultando CVE en NVD (puede tardar: la API limita las peticiones)")
+    pause = 0.7 if api_key else 6.5   # límites públicos de NVD: 5 peticiones/30 s sin clave
+    first = True
+    for p in result.ports:
+        if p.state != "open":
+            continue
+        full, _ = clean_version(p.version)
+        cpe23 = next((c for c in (nmap_cpe_to_23(c, full) for c in p.cpes) if c), "")
+        if not cpe23:
+            p.cve_note = "Nmap no dio un CPE con producto y versión."
+            continue
+        if not first:
+            time.sleep(pause)
+        first = False
+        try:
+            p.cves, discarded = query_nvd(cpe23, api_key, full, pause)
+            p.cve_note = f"Producto consultado: `{':'.join(cpe23.split(':')[:5])}`, filtrado para la versión {full}"
+            if discarded:
+                p.cve_note += f" ({discarded} CVE del producto descartados por no afectar a esta versión)"
+            p.cve_discarded = discarded
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+            p.cve_note = f"No se pudo consultar NVD ({exc})."
+            warn(f"NVD no respondió para {p.number}/{p.protocol}: {exc}")
+    total = sum(len(p.cves) for p in result.ports)
+    critical = sum(1 for p in result.ports for c in p.cves if c.severity in ("CRITICAL", "HIGH"))
+    dropped = sum(p.cve_discarded for p in result.ports)
+    if total:
+        warn(f"{total} CVE afectan a las versiones detectadas ({critical} de gravedad alta o crítica).")
+    if dropped:
+        info(f"Revisados además {dropped} CVE de esos productos que no afectan a las versiones detectadas.")
+    else:
+        ok("NVD no devolvió CVE para las versiones detectadas.")
+
+
+# --------------------------------------------------------------------------- #
 # Presentación
 # --------------------------------------------------------------------------- #
 def print_summary(result: ScanResult) -> None:
@@ -472,7 +821,9 @@ def print_summary(result: ScanResult) -> None:
             port_id = f"{p.number}/{p.protocol}"
             print(f"{port_id:<10} {p.service_label:<16} {p.version_label}")
         print()
+    print_hints(result)
     print_exploits(open_ports)
+    print_cves(open_ports)
 
 
 def print_exploits(ports: list, limit: int = 5) -> None:
@@ -513,6 +864,48 @@ def print_exploits(ports: list, limit: int = 5) -> None:
     print()
 
 
+def print_cves(ports: list, limit: int = 3) -> None:
+    with_cves = [p for p in ports if p.cves]
+    if not with_cves:
+        return
+    header = "CVE según NVD (por gravedad)"
+    if HAS_RICH:
+        console.print(f"[bold magenta]{header}[/]")
+    else:
+        print(header + "\n" + "-" * len(header))
+    colors = {"CRITICAL": "bold red", "HIGH": "red", "MEDIUM": "yellow", "LOW": "dim"}
+    for p in with_cves:
+        line = f"{p.number}/{p.protocol} {p.service_label}: {len(p.cves)} CVE"
+        console.print(f"\n  [bold]{escape(line)}[/]") if HAS_RICH else print(f"\n  {line}")
+        for c in p.cves[:limit]:
+            sev = SEVERITY_ES.get(c.severity, c.severity.lower())
+            desc = (c.description[:90] + "…") if len(c.description) > 90 else c.description
+            if HAS_RICH:
+                console.print(f"    [{colors.get(c.severity, 'white')}]{c.score:>4} {sev:<8}[/] "
+                              f"{c.cve_id:<16} [dim]{escape(desc)}[/]", highlight=False)
+            else:
+                print(f"    {c.score:>4} {sev:<8} {c.cve_id:<16} {desc}")
+    print()
+
+
+def print_hints(result: ScanResult) -> None:
+    if not result.hints:
+        return
+    header = "Pistas"
+    if HAS_RICH:
+        console.print(f"[bold cyan]{header}[/]")
+    else:
+        print(header + "\n" + "-" * len(header))
+    for priority, text in result.hints:
+        mark = "!" if priority == 0 else "*"
+        if HAS_RICH:
+            color = "bold yellow" if priority == 0 else "cyan"
+            console.print(f"  [{color}]{mark}[/] {escape(text)}", highlight=False)
+        else:
+            print(f"  {mark} {text}")
+    print()
+
+
 def build_markdown(result: ScanResult) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M")
     open_ports = [p for p in result.ports if p.state == "open"]
@@ -534,6 +927,11 @@ def build_markdown(result: ScanResult) -> str:
     if any(p.relevant_exploits for p in open_ports):
         lines += ["", "> Los posibles exploits salen de buscar en Exploit-DB (searchsploit) el producto y la "
                       "versión que detecta Nmap. Son **indicios a verificar**, no vulnerabilidades confirmadas."]
+
+    if result.hints:
+        lines += ["", "## Pistas", ""]
+        for priority, text in result.hints:
+            lines.append(f"- {'**Importante:** ' if priority == 0 else ''}{text}")
 
     lines += ["", "## Detalle por servicio", ""]
     for p in open_ports:
@@ -561,14 +959,19 @@ def build_markdown(result: ScanResult) -> str:
                     title = exp.title.replace("|", "\\|")
                     fit = "versión en rango" if exp.relevance == "alta" else "sin comprobar"
                     lines.append(f"| {fit} | [{exp.edb_id}]({exp.url}) | {title} | {exp.kind or '-'} | `{exp.path or '-'}` |")
-                if len(relevant) > 15:
-                    lines.append(f"| | | ... y {len(relevant) - 15} más | | |")
                 lines.append("")
+                if len(relevant) > 15:
+                    lines.append(f"<details><summary>Ver los otros {len(relevant) - 15} posibles exploits</summary>")
+                    lines.append("")
+                    for exp in relevant[15:]:
+                        lines.append(f"- [{exp.edb_id}]({exp.url}) {exp.title}")
+                    lines.append("</details>")
+                    lines.append("")
             if low:
                 lines.append(f"<details><summary>Otros resultados menos fiables ({len(low)}): "
                              "mencionan otro componente</summary>")
                 lines.append("")
-                for exp in low[:20]:
+                for exp in low:
                     lines.append(f"- [{exp.edb_id}]({exp.url}) {exp.title}")
                 lines.append("</details>")
                 lines.append("")
@@ -578,12 +981,45 @@ def build_markdown(result: ScanResult) -> str:
         elif p.exploit_note:
             lines.append(f"*Exploits: {p.exploit_note}*")
             lines.append("")
+        if p.cves:
+            lines.append(f"**CVE según NVD ({len(p.cves)})** · {p.cve_note}")
+            lines.append("")
+            lines.append("| CVE | CVSS | Gravedad | Descripción |")
+            lines.append("|---|---|---|---|")
+            for c in p.cves[:15]:
+                desc = c.description.replace("|", "\\|").replace("\n", " ")
+                desc = desc[:160] + "…" if len(desc) > 160 else desc
+                lines.append(f"| [{c.cve_id}]({c.url}) | {c.score} | {SEVERITY_ES.get(c.severity, c.severity)} | {desc} |")
+            lines.append("")
+            if len(p.cves) > 15:
+                lines.append(f"<details><summary>Ver los otros {len(p.cves) - 15} CVE</summary>")
+                lines.append("")
+                for c in p.cves[15:]:
+                    sev = SEVERITY_ES.get(c.severity, c.severity)
+                    lines.append(f"- [{c.cve_id}]({c.url}) · {c.score} {sev}")
+                lines.append("</details>")
+                lines.append("")
+        elif p.cve_note and not p.cve_note.startswith("Producto"):
+            lines.append(f"*CVE: {p.cve_note}*")
+            lines.append("")
         lines.append("**Notas:**")
         lines.append("")
         lines.append("- ")
         lines.append("")
 
-    lines += ["## Siguientes pasos", "", "- [ ] ", ""]
+    lines += ["## Siguientes pasos", ""]
+    if result.domains:
+        lines.append(f"- [ ] Añadir a /etc/hosts: `echo \"{result.target} {' '.join(result.domains)}\" | sudo tee -a /etc/hosts`")
+        lines.append("")
+    for p in open_ports:
+        if not p.checklist:
+            continue
+        lines.append(f"### {p.number}/{p.protocol}: {p.service_label}")
+        lines.append("")
+        for step in p.checklist:
+            lines.append(f"- [ ] {step}")
+        lines.append("")
+    lines += ["### Otros", "", "- [ ] ", ""]
     return "\n".join(lines)
 
 
@@ -593,7 +1029,7 @@ def build_markdown(result: ScanResult) -> str:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         prog="firstrecon",
-        description="Reconocimiento inicial con Nmap en dos fases y informe en Markdown.",
+        description="Reconocimiento inicial con Nmap en dos fases, exploits, CVE, pistas e informe en Markdown.",
         epilog="Ejemplo: sudo python3 firstrecon.py 10.10.11.25",
     )
     parser.add_argument("target", nargs="?", help="IP o nombre de host del objetivo")
@@ -605,6 +1041,10 @@ def parse_args() -> argparse.Namespace:
                         help="no escanear: analizar un XML de Nmap ya existente")
     parser.add_argument("--no-exploits", action="store_true",
                         help="no buscar exploits con searchsploit")
+    parser.add_argument("--cve", action="store_true",
+                        help="consultar CVE y gravedad (CVSS) en la API de NVD (necesita internet)")
+    parser.add_argument("--nvd-key", metavar="CLAVE", default=os.environ.get("NVD_API_KEY", ""),
+                        help="clave de la API de NVD (más rápido). También vale la variable NVD_API_KEY")
     parser.add_argument("-V", "--version", action="version", version=f"FirstRecon {__version__}")
     return parser.parse_args()
 
@@ -644,6 +1084,9 @@ def main() -> None:
 
     if not args.no_exploits:
         search_all_exploits(result)
+    if args.cve:
+        search_all_cves(result, args.nvd_key)
+    analyze(result)
 
     print_summary(result)
 

@@ -1,14 +1,16 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<nmaprun scanner="nmap" args="nmap -sC -sV -n -Pn -p 22,80,445 -oX ejemplo_nmap.xml 10.10.10.5" start="1765700000" version="7.95">
+<nmaprun scanner="nmap" args="nmap -sC -sV -n -Pn -p 21,22,80,443,445,8080 -oX ejemplo_nmap.xml 10.10.10.5" start="1765700000" version="7.95">
 <host>
 <status state="up" reason="user-set"/>
 <address addr="10.10.10.5" addrtype="ipv4"/>
-<hostnames><hostname name="lab.local" type="user"/></hostnames>
+<hostnames/>
 <ports>
-<port protocol="tcp" portid="22"><state state="open" reason="syn-ack"/><service name="ssh" product="OpenSSH" version="7.2p2 Ubuntu 4ubuntu2.8" extrainfo="Ubuntu Linux; protocol 2.0" method="probed" conf="10"/><script id="ssh-hostkey" output="&#xa;  2048 aa:bb:cc:dd (RSA)&#xa;  256 ee:ff:00:11 (ECDSA)"/></port>
-<port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/><service name="http" product="Apache httpd" version="2.4.18" extrainfo="(Ubuntu)" method="probed" conf="10"/><script id="http-title" output="Mi blog | WordPress"/><script id="http-generator" output="WordPress 4.9.8"/></port>
-<port protocol="tcp" portid="443"><state state="open" reason="syn-ack"/><service name="http" product="nginx" version="1.18.0" tunnel="ssl" method="probed" conf="10"/></port>
-<port protocol="tcp" portid="445"><state state="open" reason="syn-ack"/><service name="netbios-ssn" product="Samba smbd" version="3.X - 4.X" extrainfo="workgroup: WORKGROUP" method="probed" conf="10"/></port>
+<port protocol="tcp" portid="21"><state state="open" reason="syn-ack"/><service name="ftp" product="vsftpd" version="3.0.3" ostype="Unix" method="probed" conf="10"><cpe>cpe:/a:vsftpd:vsftpd:3.0.3</cpe></service><script id="ftp-anon" output="Anonymous FTP login allowed (FTP code 230)&#xa;-rw-r--r--    1 0        0             120 Dec 01 10:00 nota.txt"/></port>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack"/><service name="ssh" product="OpenSSH" version="7.2p2 Ubuntu 4ubuntu2.8" extrainfo="Ubuntu Linux; protocol 2.0" method="probed" conf="10"><cpe>cpe:/a:openbsd:openssh:7.2p2</cpe><cpe>cpe:/o:linux:linux_kernel</cpe></service><script id="ssh-hostkey" output="&#xa;  2048 aa:bb:cc:dd (RSA)&#xa;  256 ee:ff:00:11 (ECDSA)"/></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/><service name="http" product="Apache httpd" version="2.4.18" extrainfo="(Ubuntu)" method="probed" conf="10"><cpe>cpe:/a:apache:http_server:2.4.18</cpe></service><script id="http-title" output="Did not follow redirect to http://lab.htb/"/><script id="http-server-header" output="Apache/2.4.18 (Ubuntu)"/></port>
+<port protocol="tcp" portid="443"><state state="open" reason="syn-ack"/><service name="http" product="nginx" version="1.18.0" tunnel="ssl" method="probed" conf="10"><cpe>cpe:/a:igor_sysoev:nginx:1.18.0</cpe></service><script id="ssl-cert" output="Subject: commonName=lab.htb&#xa;Subject Alternative Name: DNS:lab.htb, DNS:dev.lab.htb"/></port>
+<port protocol="tcp" portid="445"><state state="open" reason="syn-ack"/><service name="netbios-ssn" product="Samba smbd" version="3.X - 4.X" extrainfo="workgroup: WORKGROUP" method="probed" conf="10"><cpe>cpe:/a:samba:samba</cpe></service></port>
+<port protocol="tcp" portid="8080"><state state="open" reason="syn-ack"/><service name="http" product="Apache httpd" version="2.4.18" method="probed" conf="10"><cpe>cpe:/a:apache:http_server:2.4.18</cpe></service><script id="http-generator" output="WordPress 4.9.8"/><script id="http-title" output="Blog de pruebas"/><script id="http-methods" output="&#xa;  Supported Methods: GET HEAD POST OPTIONS PUT DELETE&#xa;  Potentially risky methods: PUT DELETE"/></port>
 </ports>
 </host>
 </nmaprun>
