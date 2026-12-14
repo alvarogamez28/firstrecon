@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap" args="nmap -sC -sV -n -Pn -p 22,80,445 -oX ejemplo_nmap.xml 10.10.10.5" start="1765700000" version="7.95">
+<host>
+<status state="up" reason="user-set"/>
+<address addr="10.10.10.5" addrtype="ipv4"/>
+<hostnames><hostname name="lab.local" type="user"/></hostnames>
+<ports>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack"/><service name="ssh" product="OpenSSH" version="7.2p2 Ubuntu 4ubuntu2.8" extrainfo="Ubuntu Linux; protocol 2.0" method="probed" conf="10"/><script id="ssh-hostkey" output="&#xa;  2048 aa:bb:cc:dd (RSA)&#xa;  256 ee:ff:00:11 (ECDSA)"/></port>
+<port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/><service name="http" product="Apache httpd" version="2.4.18" extrainfo="(Ubuntu)" method="probed" conf="10"/><script id="http-title" output="Mi blog | WordPress"/><script id="http-generator" output="WordPress 4.9.8"/></port>
+<port protocol="tcp" portid="443"><state state="open" reason="syn-ack"/><service name="http" product="nginx" version="1.18.0" tunnel="ssl" method="probed" conf="10"/></port>
+<port protocol="tcp" portid="445"><state state="open" reason="syn-ack"/><service name="netbios-ssn" product="Samba smbd" version="3.X - 4.X" extrainfo="workgroup: WORKGROUP" method="probed" conf="10"/></port>
+</ports>
+</host>
+</nmaprun>
