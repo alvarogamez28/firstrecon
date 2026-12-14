@@ -1,0 +1,8 @@
+# Resultados de escaneos: no subirlos nunca al repositorio
+reports/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
